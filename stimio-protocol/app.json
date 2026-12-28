@@ -1,0 +1,1 @@
+{"expo":{"name":"stimio","slug":"stimio","version":"2.0.0","android":{"package":"com.segal.stimio"},"ios":{"bundleIdentifier":"com.segal.stimio"},"plugins":["react-native-ble-manager"]}}
