@@ -1,5 +1,5 @@
 
-name: Build Android APK
+name: Build APK
 
 on:
   workflow_dispatch:
@@ -58,11 +58,11 @@ jobs:
         working-directory: stimio-protocol/android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew assembleRelease
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: stimio-debug-apk
-          path: stimio-protocol/android/app/build/outputs/apk/debug/app-debug.apk
+          path: stimio-protocol/android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
