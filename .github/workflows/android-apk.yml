@@ -12,6 +12,10 @@ jobs:
   build:
     runs-on: ubuntu-24.04
 
+    defaults:
+      run:
+        working-directory: ./stimio-protocol
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -21,6 +25,7 @@ jobs:
         with:
           node-version: 22.13.1
           cache: npm
+          cache-dependency-path: stimio-protocol/package-lock.json
 
       - name: Setup Java
         uses: actions/setup-java@v4
@@ -50,7 +55,7 @@ jobs:
           EXPO_NO_TELEMETRY: 1
 
       - name: Build Debug APK
-        working-directory: android
+        working-directory: stimio-protocol/android
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug
@@ -59,5 +64,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: stimio-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: stimio-protocol/android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
