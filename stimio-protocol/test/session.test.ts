@@ -56,3 +56,24 @@ test('amplitude plus offset limit', () => {
   const cfg: Config = { a: ch, b: { ...ch, mode: 0 }, stimMinutes: 20, riseSeconds: 10, fallSeconds: 10, sham: false, shamRamp: 10 };
   assert.throws(() => validate(cfg), /2000/);
 });
+
+test('split reply with noise, read retry, then drop', async () => {
+  let data = (_: Uint8Array) => {};
+  let writes = 0, closed = false;
+  const s = new Session({
+    async write(b) {
+      if (++writes === 1) return; // first request lost
+      queueMicrotask(() => [0x00, b[0], 0x00, 0x32].forEach((x) => data(Uint8Array.of(x))));
+    },
+    onData: (cb) => { data = cb; },
+    onDisconnect: () => {},
+    close: async () => { closed = true; },
+  }, 30);
+  await s.poll();
+  assert.equal(writes, 2);
+  assert.equal(s.state.status?.battery, 0x32);
+  assert.equal(s.failures, 0);
+  s.drop();
+  assert.equal(s.state.link, 'lost');
+  assert.ok(closed);
+});

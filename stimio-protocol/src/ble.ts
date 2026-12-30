@@ -4,7 +4,16 @@ import type { Transport } from './session.ts';
 
 /** As in the original app, the characteristics are discovered by their properties (no fixed UUIDs). */
 export async function connectBle(id: string): Promise<Transport & { close(): Promise<void> }> {
-  await BleManager.connect(id);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      BleManager.connect(id),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('connect timeout')), 8000); }),
+    ]);
+  } catch (e) {
+    BleManager.disconnect(id).catch(() => {});
+    throw e;
+  } finally { clearTimeout(timer); }
   const info = await BleManager.retrieveServices(id);
   const tx = info.characteristics?.find((x: any) => x.properties.WriteWithoutResponse);
   const rx = info.characteristics?.find((x: any) => x.properties.Notify && x.service === tx?.service);
@@ -24,6 +33,6 @@ export async function connectBle(id: string): Promise<Transport & { close(): Pro
     write: (b) => BleManager.writeWithoutResponse(id, tx.service, tx.characteristic, Array.from(b)),
     onData: (cb) => { data = cb; },
     onDisconnect: (cb) => { lost = cb; },
-    close: () => BleManager.disconnect(id),
+    close: () => { s1.remove(); s2.remove(); return BleManager.disconnect(id); },
   };
 }

@@ -5,6 +5,7 @@ export interface Transport {
   write(data: Uint8Array): Promise<void>;
   onData(cb: (chunk: Uint8Array) => void): void;
   onDisconnect(cb: () => void): void;
+  close?(): Promise<void>;
 }
 export interface ChannelConfig {
   mode: number; amplitude: number; offset: number;
@@ -38,9 +39,10 @@ export class Session {
   private timeout: number;
   private queue: Promise<unknown> = Promise.resolve();
   private epoch = 0; // bumped on stop/disconnect to drop queued work
+  failures = 0; // consecutive timeouts
   private pending: { feed: (b: Uint8Array) => void; fail: (e: Error) => void } | null = null;
 
-  constructor(t: Transport, timeout = 1000) {
+  constructor(t: Transport, timeout = 2500) {
     this.timeout = timeout;
     this.attach(t);
   }
@@ -48,12 +50,27 @@ export class Session {
   /** Bind a (new) link. After a reconnect call attach() and then reconnected(). */
   attach(t: Transport) {
     this.t = t;
+    this.failures = 0;
     t.onData((b) => this.pending?.feed(b));
-    t.onDisconnect(() => {
-      this.epoch++;
-      this.pending?.fail(new Error('disconnected'));
-      this.set({ link: 'lost', stale: true }); // the device keeps running
-    });
+    t.onDisconnect(() => this.markLost());
+  }
+
+  private markLost() {
+    this.epoch++;
+    this.pending?.fail(new Error('disconnected'));
+    this.set({ link: 'lost', stale: true }); // the device keeps running
+  }
+
+  /** Force a reconnect when the link looks alive but nothing answers. */
+  drop() {
+    this.markLost();
+    this.t.close?.().catch(() => {});
+  }
+
+  /** Leave this device for good. */
+  close() {
+    this.onChange = () => {};
+    this.drop();
   }
 
   private set(p: Partial<State>) { this.state = { ...this.state, ...p }; this.onChange(this.state); }
@@ -73,12 +90,13 @@ export class Session {
   private exchange<T>(cmd: Uint8Array, accept: (b: Uint8Array) => T | null): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       const done = () => { clearTimeout(timer); this.pending = null; };
+      const ok = (v: T) => { this.failures = 0; done(); resolve(v); };
       const fail = (e: Error) => { done(); reject(e); };
-      const timer = setTimeout(() => fail(new Error(`timeout 0x${cmd[0].toString(16)}`)), this.timeout);
+      const timer = setTimeout(() => (this.failures++, fail(new Error(`timeout 0x${cmd[0].toString(16)}`))), this.timeout);
       this.pending = {
         fail,
         feed: (b) => {
-          try { const v = accept(b); if (v !== null) { done(); resolve(v); } } catch (e) { fail(e as Error); }
+          try { const v = accept(b); if (v !== null) ok(v); } catch (e) { fail(e as Error); }
         },
       };
       this.t.write(cmd).catch(fail);
@@ -86,14 +104,27 @@ export class Session {
   }
 
   private reply(cmd: Uint8Array) {
-    return this.exchange(cmd, (b) => (b.length === 3 && b[0] === cmd[0] ? r.parseReply(b).value : null));
+    let buf: number[] = []; // a 3-byte reply may arrive in pieces
+    return this.exchange(cmd, (chunk) => {
+      buf.push(...chunk);
+      while (buf.length && buf[0] !== cmd[0]) buf.shift();
+      return buf.length >= 3 ? r.parseReply(Uint8Array.from(buf.slice(0, 3))).value : null;
+    });
+  }
+  /** Retry once. Only for read commands: never for settings or Start. */
+  private async retry<T>(job: () => Promise<T>): Promise<T> {
+    const epoch = this.epoch;
+    try { return await job(); } catch (e) {
+      if (epoch !== this.epoch) throw e;
+      return job();
+    }
   }
   private text(cmd: Uint8Array) {
     const a = new r.TextAssembler(cmd[0] as 0xee | 0xf5);
     return this.exchange(cmd, (b) => a.push(b));
   }
   private async status() {
-    const value = await this.reply(c.readStatus());
+    const value = await this.retry(() => this.reply(c.readStatus()));
     const status = r.parseStatus(value);
     this.set({ status });
     return { value, status };
@@ -137,10 +168,10 @@ export class Session {
     return this.run(async () => {
       const { status } = await this.status();
       if (status.sequence === r.Sequence.impedance || status.sequence === r.Sequence.stim) {
-        const m = r.parseMeasurements(await this.text(c.readMeasurements()));
+        const m = await this.retry(async () => r.parseMeasurements(await this.text(c.readMeasurements())));
         this.set({ measurements: m, remainingSeconds: m.remainingSeconds, stale: false });
       } else {
-        const remaining = status.sequence === r.Sequence.finished ? await this.reply(c.readRemaining()) : null;
+        const remaining = status.sequence === r.Sequence.finished ? await this.retry(() => this.reply(c.readRemaining())) : null;
         this.set({ remainingSeconds: remaining, stale: false });
       }
     });

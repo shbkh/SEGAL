@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { Alert, PermissionsAndroid, Platform, Pressable, SafeAreaView, ScrollView, Text, TextInput, Vibration, View } from 'react-native';
 import BleManager from 'react-native-ble-manager';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { useKeepAwake } from 'expo-keep-awake';
 import { connectBle } from './src/ble';
 import { Mode } from './src/commands';
 import { Sequence } from './src/responses';
@@ -40,7 +42,19 @@ function toConfig(a: Form, b: Form, s: Form, sham: boolean): Config {
   return { a: ch(a), b: ch(b), stimMinutes: Number(s.stim), riseSeconds: Number(s.rise), fallSeconds: Number(s.fall), sham, shamRamp: Number(s.ramp) };
 }
 
+const SAVED = 'deviceId';
+const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
+
+async function askPermissions() {
+  if (Platform.OS !== 'android' || Number(Platform.Version) < 23) return;
+  const P = PermissionsAndroid.PERMISSIONS;
+  await PermissionsAndroid.requestMultiple(Number(Platform.Version) >= 31 ? [P.BLUETOOTH_SCAN, P.BLUETOOTH_CONNECT] : [P.ACCESS_FINE_LOCATION]);
+}
+
 export default function App() {
+  useKeepAwake();
+  const [saved, setSaved] = useState<string | null | undefined>(undefined); // undefined = still loading
+  const seen = useRef(new Set<string>());
   const [devices, setDevices] = useState<{ id: string; name?: string }[]>([]);
   const [state, setState] = useState<State | null>(null);
   const [a, setA] = useState<Form>({ ...channel, mode: '1' });
@@ -58,29 +72,71 @@ export default function App() {
 
   useEffect(() => {
     BleManager.start({ showAlert: false });
+    AsyncStorage.getItem(SAVED).then(setSaved, () => setSaved(null));
     const sub = BleManager.onDiscoverPeripheral((p: any) => {
+      seen.current.add(p.id);
       if (p.name) setDevices((d) => (d.some((x) => x.id === p.id) ? d : [...d, p]));
     });
     return () => sub.remove();
   }, []);
 
   const scan = () => act(async () => {
-    if (Platform.OS === 'android' && Number(Platform.Version) >= 23) {
-      const P = PermissionsAndroid.PERMISSIONS;
-      await PermissionsAndroid.requestMultiple(Number(Platform.Version) >= 31 ? [P.BLUETOOTH_SCAN, P.BLUETOOTH_CONNECT] : [P.ACCESS_FINE_LOCATION]);
-    }
+    await askPermissions();
     setDevices([]);
     await BleManager.scan({ serviceUUIDs: [], seconds: 6 });
   });
 
-  const connect = (id: string) => act(async () => {
-    const s = new Session(await connectBle(id));
+  const open = async (id: string, cancelled = () => false) => {
+    const link = await connectBle(id);
+    const s = new Session(link);
+    try {
+      await s.poll(); // read only
+      if (cancelled()) throw new Error('cancelled');
+    } catch (e) { s.close(); throw e; }
     deviceId.current = id;
     session.current = s;
     s.onChange = setState;
-    await s.poll();
     setState(s.state);
+  };
+
+  const connect = (id: string) => act(async () => {
+    await open(id);
+    await AsyncStorage.setItem(SAVED, id);
+    setSaved(id);
   });
+
+  // saved device: connect as soon as it is seen. Android limits how often a scan may start.
+  const connected = state !== null;
+  useEffect(() => {
+    if (!saved || connected) return;
+    let stopped = false;
+    (async () => {
+      await askPermissions();
+      while (!stopped) {
+        try {
+          seen.current.delete(saved);
+          await BleManager.scan({ serviceUUIDs: [], seconds: 5 });
+          for (let i = 0; i < 25 && !stopped && !seen.current.has(saved); i++) await wait(200);
+          if (!stopped && seen.current.has(saved)) {
+            await BleManager.stopScan();
+            await open(saved, () => stopped);
+            return;
+          }
+        } catch {}
+        await wait(3000);
+      }
+    })();
+    return () => { stopped = true; BleManager.stopScan().catch(() => {}); };
+  }, [saved, connected]);
+
+  const forget = async () => {
+    await AsyncStorage.removeItem(SAVED);
+    session.current?.close();
+    session.current = null;
+    setState(null);
+    setDevices([]);
+    setSaved(null);
+  };
 
   // poll every second while connected
   useEffect(() => {
@@ -89,7 +145,8 @@ export default function App() {
     const timer = setInterval(() => {
       if (running) return;
       running = true;
-      session.current!.poll().catch(() => {}).finally(() => { running = false; });
+      const s = session.current!;
+      s.poll().catch(() => { if (s.failures >= 3) s.drop(); }).finally(() => { running = false; });
     }, 1000);
     return () => clearInterval(timer);
   }, [state?.link]);
@@ -139,7 +196,13 @@ export default function App() {
             <T>DISCONNECTED - ارتباط قطع شد. تحریک ممکن است روی دستگاه ادامه داشته باشد.</T>
           </View>
         )}
-        {!state ? (
+        {state && <T>{lost ? '● ارتباط قطع است' : '● متصل'}</T>}
+        {!state ? saved === undefined ? null : saved ? (
+          <>
+            <T>در انتظار دستگاه… بلوتوث گوشی و دستگاه را روشن کنید.</T>
+            <Btn title="فراموش کردن دستگاه" color="#455a64" onPress={forget} />
+          </>
+        ) : (
           <>
             <Btn title="جستجوی دستگاه" onPress={scan} off={busy} />
             {devices.map((d) => <Btn key={d.id} title={d.name ?? d.id} color="#455a64" onPress={() => connect(d.id)} off={busy} />)}
@@ -150,11 +213,14 @@ export default function App() {
           <>
             {channelForm('A', a, setA)}
             {channelForm('B', b, setB)}
+            <View style={{ height: 2, backgroundColor: '#90a4ae', marginVertical: 12 }} />
+            <T>زمان‌بندی و Sham</T>
             {[['stim', 'زمان تحریک (دقیقه)'], ['rise', 'زمان رایز (ثانیه)'], ['fall', 'زمان فال (ثانیه)'], ['ramp', 'رمپ Sham (ثانیه)']].map(([k, label]) => (
               <Field key={k} label={label} value={times[k]} set={(v) => setTimes({ ...times, [k]: v })} />
             ))}
             <Btn title={`Sham: ${sham ? 'روشن' : 'خاموش'}`} color="#455a64" onPress={() => setSham(!sham)} />
             <Btn title="ارسال و تست امپدانس" off={busy || lost} onPress={() => act(async () => { await s!.configure(toConfig(a, b, times, sham)); await s!.testImpedance(); })} />
+            <Btn title="فراموش کردن دستگاه" color="#455a64" off={busy} onPress={forget} />
           </>
         ) : (
           <>
